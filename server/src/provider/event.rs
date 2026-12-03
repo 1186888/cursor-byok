@@ -5,6 +5,7 @@ use crate::model::{ProviderReplayState, Usage};
 pub enum FinishReason {
     Stop,
     Length,
+    Refusal,
     ToolUse,
 }
 

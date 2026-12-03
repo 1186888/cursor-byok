@@ -194,6 +194,29 @@ async fn summarize_replaces_model_history_and_preserves_cursor_history() {
         matches!(new_user_parts.as_slice(), [ContentPart::Text { text }]
         if text.contains("what remains?") && !text.contains("remember alpha"))
     );
+
+    // A summary request can finish without text when the provider refuses.
+    // It should commit a bounded local summary, not fail the whole run.
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "refused-summary".into(),
+        },
+        ModelEvent::Done(FinishReason::Refusal),
+    ]);
+    let fallback = run(
+        &registry,
+        "compact-refused",
+        summary_request(
+            "conversation",
+            &model.model_hash,
+            after.checkpoints.last().unwrap().clone(),
+        ),
+    )
+    .await;
+    assert_eq!(fallback.summary_completed, 1);
+    assert!(fallback.summary.contains("what remains?"));
+    assert!(fallback.summary.contains("new answer"));
+    assert_eq!(provider.requests().len(), 4);
 }
 
 #[tokio::test]

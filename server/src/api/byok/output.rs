@@ -73,6 +73,7 @@ impl Output {
         let finish = match self.finish.unwrap_or(FinishReason::Stop) {
             FinishReason::Stop => "stop",
             FinishReason::Length => "length",
+            FinishReason::Refusal => "content_filter",
             FinishReason::ToolUse => "tool_calls",
         };
         match protocol {
@@ -103,7 +104,12 @@ impl Output {
                     "input":serde_json::from_str::<Value>(&tool.arguments).unwrap_or(json!({}))})
                 }));
                 json!({"id":id,"type":"message","role":"assistant","model":model,"content":content,
-                    "stop_reason":if self.tools.is_empty() { match self.finish { Some(FinishReason::Length) => "max_tokens", _ => "end_turn" } } else { "tool_use" },
+                    "stop_reason": match self.finish {
+                        Some(FinishReason::Refusal) => "refusal",
+                        Some(FinishReason::Length) => "max_tokens",
+                        _ if !self.tools.is_empty() => "tool_use",
+                        _ => "end_turn",
+                    },
                     "stop_sequence":null,"usage":usage})
             }
         }
@@ -298,6 +304,7 @@ fn stream_events(
                 let finish = match reason {
                     FinishReason::Stop => "stop",
                     FinishReason::Length => "length",
+                    FinishReason::Refusal => "content_filter",
                     FinishReason::ToolUse => "tool_calls",
                 };
                 let mut events = vec![("message", chat_chunk(id, model, json!({}), json!(finish)))];
@@ -428,6 +435,7 @@ fn stream_events(
                 let stop = match reason {
                     FinishReason::Stop => "end_turn",
                     FinishReason::Length => "max_tokens",
+                    FinishReason::Refusal => "refusal",
                     FinishReason::ToolUse => "tool_use",
                 };
                 vec![

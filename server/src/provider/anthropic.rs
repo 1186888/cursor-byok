@@ -211,7 +211,8 @@ impl Provider for AnthropicProvider {
                         finish = match value.pointer("/delta/stop_reason").and_then(Value::as_str) {
                             Some("tool_use") => Some(FinishReason::ToolUse),
                             Some("max_tokens" | "model_context_window_exceeded") => Some(FinishReason::Length),
-                            Some("end_turn" | "stop_sequence" | "pause_turn" | "refusal") => Some(FinishReason::Stop),
+                            Some("refusal") => Some(FinishReason::Refusal),
+                            Some("end_turn" | "stop_sequence" | "pause_turn") => Some(FinishReason::Stop),
                             None => finish,
                             Some(_) => Some(if saw_tool { FinishReason::ToolUse } else { FinishReason::Stop }),
                         };
@@ -235,7 +236,7 @@ impl Provider for AnthropicProvider {
                             yield ModelEvent::Usage(usage);
                         }
                         let finish = match finish {
-                            Some(FinishReason::Length) => FinishReason::Length,
+                            Some(reason @ (FinishReason::Length | FinishReason::Refusal)) => reason,
                             _ if saw_tool => FinishReason::ToolUse,
                             Some(finish) => finish,
                             None => FinishReason::Stop,
@@ -260,7 +261,7 @@ impl Provider for AnthropicProvider {
                 if let Some(usage) = final_usage { yield ModelEvent::Usage(usage); }
                 terminal = true;
                 let finish = match finish {
-                    Some(FinishReason::Length) => FinishReason::Length,
+                    Some(reason @ (FinishReason::Length | FinishReason::Refusal)) => reason,
                     _ if saw_tool => FinishReason::ToolUse,
                     Some(finish) => finish,
                     None => FinishReason::Stop,

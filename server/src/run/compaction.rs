@@ -4,8 +4,9 @@ use std::collections::HashSet;
 
 use crate::{
     model::{
-        estimate_context_tokens, estimate_projected_messages_tokens, CanonicalMessage, PreparedRun,
-        ProjectedContent, ProjectedMessage, Role,
+        estimate_context_tokens, estimate_projected_messages_tokens, CanonicalMessage, ContentPart,
+        MessageContent, ModelRequest, ModelSpec, PreparedRun, ProjectedContent, ProjectedMessage,
+        PromptSpec, Role,
     },
     store::ContextUsageAnchor,
 };
@@ -194,16 +195,92 @@ pub(super) fn partition(
     (compactable, retained)
 }
 
+pub(super) fn summary_request(model: &ModelSpec, history: Vec<ProjectedMessage>) -> ModelRequest {
+    let mut model = model.clone();
+    model.max_output_tokens = Some(OUTPUT_TOKENS);
+    model.reasoning = Default::default();
+    model.extra_params = serde_json::json!({});
+    model.summary_only = true;
+    let mut history = history;
+    for message in &mut history {
+        if let ProjectedContent::Assistant {
+            thinking,
+            replay_state,
+            ..
+        } = &mut message.content
+        {
+            thinking.clear();
+            *replay_state = None;
+        }
+    }
+    let history = compaction_history(history, model.context_window_tokens);
+    ModelRequest {
+        prompt: PromptSpec {
+            instructions: INSTRUCTIONS.into(),
+            tools: Vec::new(),
+        },
+        model,
+        history,
+    }
+}
+
+pub(super) fn model_summary(cycle: Option<&super::ModelCycleResult>) -> Option<&str> {
+    let cycle = cycle?;
+    let summary = cycle.text.trim();
+    (cycle.calls.is_empty() && !summary.is_empty()).then_some(summary)
+}
+
 pub(super) fn fallback_summary(messages: &[CanonicalMessage]) -> String {
-    let serialized = serde_json::to_string(messages).unwrap_or_default();
-    let start = serialized
-        .char_indices()
-        .rev()
-        .nth(FALLBACK_CHARS.saturating_sub(1))
-        .map_or(0, |(index, _)| index);
+    const ENTRY_CHARS: usize = 1_500;
+    let mut entries = Vec::new();
+    let mut remaining = FALLBACK_CHARS;
+    for message in messages.iter().rev() {
+        let (label, texts): (&str, Vec<&str>) = match &message.content {
+            MessageContent::Parts { parts } => {
+                let label = match message.role {
+                    Role::User => "User",
+                    Role::Assistant => "Assistant",
+                    _ => continue,
+                };
+                let texts = parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentPart::Text { text } => Some(text.as_str()),
+                        ContentPart::Image { .. } => None,
+                    })
+                    .collect();
+                (label, texts)
+            }
+            MessageContent::Assistant { text, .. } => ("Assistant", vec![text]),
+            MessageContent::ToolResult(result) => {
+                ("Tool result", vec![&result.name, &result.content])
+            }
+        };
+        let mut entry = format!("{label}: ");
+        let label_len = entry.len();
+        let body_limit = remaining.min(ENTRY_CHARS).saturating_sub(label_len + 1);
+        if body_limit == 0 {
+            break;
+        }
+        entry.extend(
+            texts
+                .into_iter()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .flat_map(|text| text.chars().chain(std::iter::once(' ')))
+                .take(body_limit),
+        );
+        let entry = entry.trim_end();
+        if entry.len() <= label_len {
+            continue;
+        }
+        remaining -= entry.chars().count() + 1;
+        entries.push(entry.to_owned());
+    }
+    entries.reverse();
     format!(
-        "Durable recent conversation state:\n{}",
-        &serialized[start..]
+        "Recent visible conversation (local fallback):\n{}",
+        entries.join("\n")
     )
 }
 
@@ -232,6 +309,71 @@ mod tests {
             action: RunAction::Start,
             base_checkpoint_id: CheckpointId(1),
         }
+    }
+
+    #[test]
+    fn summaries_only_include_visible_history() {
+        let assistant = CanonicalMessage {
+            message_id: "assistant".into(),
+            role: Role::Assistant,
+            origin: Origin::Assistant,
+            content: MessageContent::Assistant {
+                text: "public answer".into(),
+                thinking: "private reasoning".into(),
+                tool_round_id: None,
+                replay_state: Some(crate::model::ProviderReplayState {
+                    provider_kind: "anthropic".into(),
+                    value: serde_json::json!({"signature": "opaque signature"}),
+                }),
+                tool_calls: Vec::new(),
+            },
+            runtime_event_id: None,
+        };
+        let messages = vec![
+            CanonicalMessage::text("user", Role::User, Origin::User, "用户目标"),
+            assistant,
+        ];
+        let mut model = ModelSpec::new("model");
+        model.reasoning.enabled = true;
+        model.reasoning.effort = Some("high".into());
+        model.extra_params = serde_json::json!({"thinking": {"type": "adaptive"}});
+        let request = summary_request(&model, project_messages(&messages).unwrap());
+        assert!(request.model.summary_only);
+        assert!(!request.model.reasoning.enabled);
+        assert!(request.model.reasoning.effort.is_none());
+        assert_eq!(request.model.extra_params, serde_json::json!({}));
+        assert_eq!(request.model.max_output_tokens, Some(OUTPUT_TOKENS));
+        assert!(request.prompt.tools.is_empty());
+        let history = serde_json::to_string(&request.history).unwrap();
+        let fallback = fallback_summary(&messages);
+        for text in [&history, &fallback] {
+            assert!(text.contains("用户目标"));
+            assert!(text.contains("public answer"));
+            assert!(!text.contains("private reasoning"));
+            assert!(!text.contains("opaque signature"));
+        }
+    }
+
+    #[test]
+    fn fallback_summary_bounds_large_messages_and_preserves_recent_text() {
+        let mut messages = Vec::new();
+        for number in 0..20 {
+            messages.push(CanonicalMessage::text(
+                format!("user-{number}"),
+                Role::User,
+                Origin::User,
+                "界".repeat(10_000),
+            ));
+        }
+        messages.push(CanonicalMessage::text(
+            "latest",
+            Role::User,
+            Origin::User,
+            "继续任务",
+        ));
+        let summary = fallback_summary(&messages);
+        assert!(summary.chars().count() <= FALLBACK_CHARS + 50);
+        assert!(summary.ends_with("User: 继续任务"));
     }
 
     #[test]

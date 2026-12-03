@@ -233,25 +233,24 @@ impl RunEngine {
                 "starting model call"
             );
             let mut history = history;
-            if let Err(error) = hydrate_tool_images(&self.store, &mut history).await {
-                return (RunOutcome::Failed(error.into()), usage);
-            }
-            // The usage anchor counts persisted messages only; a transient
-            // tail is provider-visible but never committed.
             let anchored_messages = history.len();
-            let history = if prepared.action == RunAction::Compact {
-                super::history::user_terminated(
-                    history,
-                    "compaction:instruction",
-                    super::compaction::INSTRUCTIONS,
-                )
+            let request = if prepared.action == RunAction::Compact {
+                let mut request = super::compaction::summary_request(&prepared.model, history);
+                request.prompt.instructions = prepared.prompt.instructions.clone();
+                request
             } else {
-                super::history::user_terminated(history, CONTINUE_MESSAGE_ID, CONTINUE_INSTRUCTION)
-            };
-            let request = crate::model::ModelRequest {
-                prompt: prepared.prompt.clone(),
-                model: prepared.model.clone(),
-                history,
+                if let Err(error) = hydrate_tool_images(&self.store, &mut history).await {
+                    return (RunOutcome::Failed(error.into()), usage);
+                }
+                crate::model::ModelRequest {
+                    prompt: prepared.prompt.clone(),
+                    model: prepared.model.clone(),
+                    history: super::history::user_terminated(
+                        history,
+                        CONTINUE_MESSAGE_ID,
+                        CONTINUE_INSTRUCTION,
+                    ),
+                }
             };
             let mut retries = 0_u32;
             let mut pending_insertions = Vec::new();
@@ -369,7 +368,7 @@ impl RunEngine {
                     }
                 };
                 match cycle {
-                    Ok(cycle) => break 'attempt cycle,
+                    Ok(cycle) => break 'attempt Some(cycle),
                     Err(cycle_failure) => {
                         if let Some(cycle_usage) = cycle_failure.usage {
                             update_context_usage_anchor(
@@ -382,6 +381,15 @@ impl RunEngine {
                         if cancellation.is_cancelled() {
                             let _ = emit(client, RunEvent::CycleInterrupted).await;
                             return (RunOutcome::Cancelled, usage);
+                        }
+                        if prepared.action == RunAction::Compact
+                            && matches!(
+                                &cycle_failure.failure,
+                                RunFailure::Provider(_) | RunFailure::Protocol(_)
+                            )
+                        {
+                            tracing::warn!(error = ?cycle_failure.failure, "manual compaction model failed; using fallback");
+                            break 'attempt None;
                         }
                         // The estimate that cleared the compaction check can
                         // still land over the real limit: it trails the
@@ -529,33 +537,27 @@ impl RunEngine {
                     }
                 }
             };
-            if let Some(cycle_usage) = cycle.usage {
-                update_context_usage_anchor(
-                    &mut context_usage_anchor,
-                    cycle_usage,
-                    anchored_messages,
-                );
+            if let Some(cycle_usage) = cycle.as_ref().and_then(|cycle| cycle.usage) {
+                if prepared.action != RunAction::Compact {
+                    update_context_usage_anchor(
+                        &mut context_usage_anchor,
+                        cycle_usage,
+                        anchored_messages,
+                    );
+                }
                 accumulate_usage(&mut usage, cycle_usage);
             }
 
             if prepared.action == RunAction::Compact {
-                if !cycle.calls.is_empty() {
-                    return (
-                        RunOutcome::Failed(RunFailure::Protocol(
-                            "compaction model returned tool calls".into(),
-                        )),
-                        usage,
-                    );
-                }
-                let summary = cycle.text.trim().to_string();
-                if summary.is_empty() {
-                    return (
-                        RunOutcome::Failed(RunFailure::Protocol(
-                            "compaction model returned an empty summary".into(),
-                        )),
-                        usage,
-                    );
-                }
+                let summary = match super::compaction::model_summary(cycle.as_ref()) {
+                    Some(summary) => summary.to_owned(),
+                    None => {
+                        tracing::warn!(
+                            "manual compaction has no usable summary; using local fallback"
+                        );
+                        super::compaction::fallback_summary(&messages)
+                    }
+                };
                 let event_id = format!("summary:{}", prepared.run_id);
                 let summary_message = CanonicalMessage {
                     message_id: format!("runtime:{event_id}"),
@@ -639,6 +641,8 @@ impl RunEngine {
                 return (RunOutcome::Completed, usage);
             }
 
+            let cycle =
+                cycle.expect("normal model attempts return a completed cycle or end the run");
             if cycle.calls.is_empty() {
                 let assistant = CanonicalMessage {
                     message_id: format!("{}:assistant:{provider_call_index}", prepared.run_id),
@@ -795,27 +799,13 @@ impl RunEngine {
             .await
             .map_err(|error| RunOutcome::Failed(error.into()))?;
         let history = crate::model::project_messages(&compactable)
-            .map(|history| {
-                super::compaction::compaction_history(history, prepared.model.context_window_tokens)
-            })
             .map_err(|error| RunOutcome::Failed(error.into()))?;
-        let mut model = prepared.model.clone();
-        model.max_output_tokens = Some(super::compaction::OUTPUT_TOKENS);
-        model.reasoning.enabled = false;
-        model.reasoning.effort = None;
         let invocation = crate::model::ModelInvocation {
             call_id: format!("{}:{provider_call_index}", prepared.run_id),
             run_id: prepared.run_id.to_string(),
             conversation_id: prepared.conversation_id.to_string(),
             provider_call_index,
-            request: crate::model::ModelRequest {
-                prompt: crate::model::PromptSpec {
-                    instructions: super::compaction::INSTRUCTIONS.into(),
-                    tools: Vec::new(),
-                },
-                model,
-                history,
-            },
+            request: super::compaction::summary_request(&prepared.model, history),
         };
         let cycle_cancellation = cancellation.child_token();
         let (silent_events, mut discarded_events) = tokio::sync::mpsc::channel(256);

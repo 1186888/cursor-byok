@@ -196,6 +196,9 @@ impl ModelConfig {
         if model.context_window_tokens.is_none() {
             model.context_window_tokens = self.context_window_tokens;
         }
+        if model.summary_only {
+            return;
+        }
         if model.reasoning.effort.is_none() {
             model.reasoning.effort = match self.model_type {
                 ModelType::OpenAi => self.reasoning_effort.clone(),
@@ -459,6 +462,8 @@ pub struct ModelSpec {
     pub context_window_tokens: Option<u64>,
     #[serde(default)]
     pub supports_image_generation: bool,
+    #[serde(skip)]
+    pub(crate) summary_only: bool,
     #[serde(default)]
     pub extra_params: serde_json::Value,
 }
@@ -473,6 +478,7 @@ impl ModelSpec {
             max_output_tokens: None,
             context_window_tokens: None,
             supports_image_generation: false,
+            summary_only: false,
             extra_params: serde_json::json!({}),
         }
     }

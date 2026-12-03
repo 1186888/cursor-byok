@@ -302,6 +302,16 @@ pub async fn consume_model_cycle(
         .into_values()
         .map(|tool| tool.call)
         .collect::<Vec<_>>();
+    if finish_reason == FinishReason::Refusal {
+        return Err(terminal_failure(
+            RunFailure::Provider(
+                "model refused to complete the response (stop_reason: refusal)".into(),
+            ),
+            text,
+            reasoning,
+            usage,
+        ));
+    }
     if finish_reason == FinishReason::Length {
         return Err(terminal_failure(
             RunFailure::Provider("model stopped before completing the response".into()),
@@ -499,6 +509,31 @@ mod tests {
         let result = cycle.await.unwrap().unwrap();
         assert_eq!(result.usage, Some(usage));
         assert!(event_rx.try_recv().is_err(), "usage must be forwarded once");
+    }
+
+    #[tokio::test]
+    async fn refusal_is_a_terminal_provider_failure_with_usage() {
+        let usage = Usage {
+            output_tokens: Some(1288),
+            ..Usage::default()
+        };
+        let events = vec![
+            Ok(ModelEvent::Start {
+                model_call_id: "call".into(),
+            }),
+            Ok(ModelEvent::Usage(usage)),
+            Ok(ModelEvent::Done(FinishReason::Refusal)),
+        ];
+        let stream = Box::pin(tokio_stream::iter(events));
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
+        let failure = consume_model_cycle(stream, &event_tx, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(failure.failure, RunFailure::Provider(message) if message.contains("refused"))
+        );
+        assert!(!failure.retryable);
+        assert_eq!(failure.usage, Some(usage));
     }
 
     #[test]
